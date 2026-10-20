@@ -15,9 +15,6 @@
 #ifdef USE_BUTTON
 #include "esphome/components/button/button.h"
 #endif
-#ifdef USE_SWITCH
-#include "esphome/components/switch/switch.h"
-#endif
 
 #include <cmath>
 
@@ -122,28 +119,6 @@ class DeskButton : public button::Button, public Parented<LoctekDesk> {
  protected:
   void press_action() override { this->parent_->run_action(this->action_); }
   DeskAction action_{ACTION_STOP};
-};
-#endif
-
-#ifdef USE_SWITCH
-// Child lock (hold M for 5 s on the handset). The box doesn't report it
-// directly: it shows "LoC" when a key is pressed while locked, and moving
-// proves it is off.
-class ChildLockSwitch : public switch_::Switch, public Component, public Parented<LoctekDesk> {
- public:
-  void setup() override {
-    this->parent_->add_on_state_callback([this]() { this->update_(); });
-    this->update_();
-  }
-  float get_setup_priority() const override { return setup_priority::DATA - 1; }
-
- protected:
-  void write_state(bool state) override { this->parent_->set_child_lock(state); }
-  void update_() {
-    bool locked = this->parent_->child_locked();
-    if (locked != this->state)
-      this->publish_state(locked);
-  }
 };
 #endif
 

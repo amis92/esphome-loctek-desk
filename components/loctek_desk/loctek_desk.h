@@ -47,7 +47,6 @@ enum DeskAction : uint8_t {
   ACTION_SAVE_PRESET_3,
   ACTION_SAVE_PRESET_4,
   ACTION_WAKE,              // light the display so the height is read again
-  ACTION_TOGGLE_CHILD_LOCK,  // hold M for 5 s
   ACTION_CLEAR_LIMITS_SUSPECT,
   // The box's own height limits (HS13B-1 handset procedures; two beeps confirm).
   ACTION_SET_LOWER_LIMIT,  // hold M+1 at the current height
@@ -92,7 +91,6 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   void set_moving_binary_sensor(binary_sensor::BinarySensor *s) { this->moving_sensor_ = s; }
   void set_limits_suspect_binary_sensor(binary_sensor::BinarySensor *s) { this->suspect_sensor_ = s; }
   void set_duty_binary_sensor(binary_sensor::BinarySensor *s) { this->duty_sensor_ = s; }
-  void set_child_lock_binary_sensor(binary_sensor::BinarySensor *s) { this->lock_sensor_ = s; }
 #endif
 
   // Commands.
@@ -101,7 +99,6 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   void move_down() { this->go_to(this->motion_cfg_.min_height); }
   void stop();
   void run_action(DeskAction action);
-  void set_child_lock(bool locked);
 
   // Raw key access for diagnostics: bypasses the motion controller.
   void hold_keys(uint16_t keys, uint32_t duration_ms);
@@ -117,7 +114,6 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   int8_t direction() const { return this->direction_; }
   float min_height() const { return this->motion_cfg_.min_height; }
   float max_height() const { return this->motion_cfg_.max_height; }
-  bool child_locked() const { return this->child_locked_; }
   bool limits_suspect() const { return this->motion_.limits_suspect(); }
   // Called whenever the height, target or direction changes.
   void add_on_state_callback(std::function<void()> &&cb) { this->state_callbacks_.push_back(std::move(cb)); }
@@ -145,8 +141,9 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   void service_tx_(uint32_t now);
   void update_wake_pin_(uint32_t now);
 
-  // Key sequences (presets, saving, child lock).
-  void start_script_(const char *name, std::vector<KeyStep> steps, Done on_done = nullptr);
+  // Key sequences (presets, saving a preset, the limit procedures).
+  void start_script_(const char *name, std::vector<KeyStep> steps, Done on_done = nullptr,
+                     bool allows_motion = false);
   void service_script_(uint32_t now);
   void begin_script_step_(uint32_t now);
   void cancel_script_(const char *why);
@@ -196,6 +193,7 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   const char *script_name_{""};
   size_t script_pos_{0};
   bool script_active_{false};
+  bool script_allows_motion_{false};  // presets move the desk; limit procedures must not
   bool script_waiting_{false};  // queued until the desk stands still
   uint32_t script_queued_ms_{0};
   bool script_step_holding_{false};
@@ -222,7 +220,6 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   uint32_t last_display_ms_{0};
   std::string display_text_;
   uint8_t last_display_raw_[3]{0xFF, 0xFF, 0xFF};
-  bool child_locked_{false};
   bool display_error_{false};
 
   // Duty cycle: seconds of movement per minute, for the last 20 minutes.
@@ -239,7 +236,7 @@ class LoctekDesk : public Component, public uart::UARTDevice {
     float scale_up;
     float scale_down;
     bool limits_suspect;
-    bool child_locked;
+    bool unused;  // was the child lock: that lives in the handset, the box never sees it
     float preset_heights[4];
     // After the box's limits were cleared: which ones are still missing.
     bool upper_limit_missing;
@@ -288,7 +285,6 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   binary_sensor::BinarySensor *moving_sensor_{nullptr};
   binary_sensor::BinarySensor *suspect_sensor_{nullptr};
   binary_sensor::BinarySensor *duty_sensor_{nullptr};
-  binary_sensor::BinarySensor *lock_sensor_{nullptr};
 #endif
 };
 

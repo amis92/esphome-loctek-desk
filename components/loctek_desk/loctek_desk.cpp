@@ -28,7 +28,6 @@ static constexpr uint32_t POLL_FALLBACK_MS = 120;
 static constexpr uint32_t STATS_INTERVAL_MS = 60000;
 // Holds for the handset's long-press procedures, with margin over the manual's figures.
 static constexpr uint32_t LIMIT_HOLD_MS = 4000;
-static constexpr uint32_t CHILD_LOCK_HOLD_MS = 5500;
 // A key sequence waits this long for the desk to stand still.
 static constexpr uint32_t SCRIPT_QUEUE_TIMEOUT_MS = 15000;
 static constexpr uint16_t PRESET_KEYS[4] = {proto::KEY_P1, proto::KEY_P2, proto::KEY_P3, proto::KEY_P4};
@@ -75,7 +74,6 @@ void LoctekDesk::setup() {
     if (s.scale_up > 0.2f && s.scale_up < 3.0f && s.scale_down > 0.2f && s.scale_down < 3.0f)
       this->motion_.set_scales(s.scale_up, s.scale_down);
     this->motion_.set_limits_suspect(s.limits_suspect);
-    this->child_locked_ = s.child_locked;
     for (int i = 0; i < 4; i++)
       this->preset_heights_[i] = s.preset_heights[i];
     this->upper_limit_missing_ = s.upper_limit_missing;
@@ -95,8 +93,6 @@ void LoctekDesk::setup() {
 #ifdef USE_BINARY_SENSOR
   if (this->suspect_sensor_ != nullptr)
     this->suspect_sensor_->publish_initial_state(this->motion_.limits_suspect());
-  if (this->lock_sensor_ != nullptr)
-    this->lock_sensor_->publish_initial_state(this->child_locked_);
   if (this->duty_sensor_ != nullptr)
     this->duty_sensor_->publish_initial_state(false);
   if (this->moving_sensor_ != nullptr)
@@ -210,11 +206,6 @@ void LoctekDesk::handle_display_(const uint8_t seg[3], uint32_t now) {
     return;
   }
   ESP_LOGI(TAG, "Display shows '%s'", d.text);
-  if (this->display_text_ == "LoC" && !this->child_locked_) {
-    this->child_locked_ = true;
-    this->notify_state_();
-    this->save_due_ms_ = now + 2000;
-  }
   if (is_error_display(this->display_text_)) {
     ESP_LOGW(TAG, "Control box error %s", d.text);
     this->display_error_ = true;
@@ -413,12 +404,6 @@ void LoctekDesk::stop() {
   this->notify_state_();
 }
 
-void LoctekDesk::set_child_lock(bool locked) {
-  if (locked == this->child_locked_)
-    return;
-  this->run_action(ACTION_TOGGLE_CHILD_LOCK);
-}
-
 void LoctekDesk::run_action(DeskAction action) {
   switch (action) {
     case ACTION_STOP:
@@ -435,11 +420,14 @@ void LoctekDesk::run_action(DeskAction action) {
         return;
       }
       static const char *const names[] = {"preset 1", "preset 2", "preset 3", "preset 4"};
-      this->start_script_(names[i], {{PRESET_KEYS[i], this->preset_tap_ms_, 0}}, [this, i]() {
-        this->pending_preset_ = i;
-        this->pending_preset_ms_ = millis();
-        this->preset_moved_ = false;
-      });
+      this->start_script_(
+          names[i], {{PRESET_KEYS[i], this->preset_tap_ms_, 0}},
+          [this, i]() {
+            this->pending_preset_ = i;
+            this->pending_preset_ms_ = millis();
+            this->preset_moved_ = false;
+          },
+          true);
       return;
     }
 
@@ -468,18 +456,9 @@ void LoctekDesk::run_action(DeskAction action) {
       // from the nearer end of travel.
       float mid = (this->min_height() + this->max_height()) / 2;
       uint16_t key = this->height() > mid ? proto::KEY_DOWN : proto::KEY_UP;
-      this->start_script_("wake", {{key, 40, 0}});
+      this->start_script_("wake", {{key, 40, 0}}, nullptr, true);
       return;
     }
-
-    case ACTION_TOGGLE_CHILD_LOCK:
-      this->start_script_("child lock", {{proto::KEY_M, CHILD_LOCK_HOLD_MS, 300}}, [this]() {
-        this->child_locked_ = !this->child_locked_;
-        ESP_LOGI(TAG, "Child lock %s", this->child_locked_ ? "on" : "off");
-        this->notify_state_();
-        this->save_due_ms_ = millis() + 1000;
-      });
-      return;
 
     case ACTION_CLEAR_LIMITS_SUSPECT:
       ESP_LOGI(TAG, "Box limits marked as trusted again");
@@ -542,7 +521,7 @@ void LoctekDesk::run_action(DeskAction action) {
 
 // ================================================================ key sequences
 
-void LoctekDesk::start_script_(const char *name, std::vector<KeyStep> steps, Done on_done) {
+void LoctekDesk::start_script_(const char *name, std::vector<KeyStep> steps, Done on_done, bool allows_motion) {
   if (this->script_active_ || this->script_waiting_) {
     ESP_LOGW(TAG, "Not running '%s': '%s' is in progress", name, this->script_name_);
     return;
@@ -553,6 +532,7 @@ void LoctekDesk::start_script_(const char *name, std::vector<KeyStep> steps, Don
   }
   this->script_ = std::move(steps);
   this->script_done_ = std::move(on_done);
+  this->script_allows_motion_ = allows_motion;
   this->script_name_ = name;
   this->script_pos_ = 0;
   this->script_waiting_ = true;
@@ -597,6 +577,14 @@ void LoctekDesk::service_script_(uint32_t now) {
   }
   if (!this->script_active_)
     return;
+  // A held combination (M+1, M+Down...) must never move the desk. If it does,
+  // let go at once and hand the desk back to the motion controller's guard.
+  if (!this->script_allows_motion_ && this->motion_.moving(now)) {
+    ESP_LOGE(TAG, "The desk moved during '%s'; aborting it", this->script_name_);
+    this->sender_release_();
+    this->cancel_script_("the desk moved");
+    return;
+  }
   if (this->script_step_holding_) {
     if (static_cast<int32_t>(now - this->script_step_until_) >= 0) {
       this->sender_release_();
@@ -763,15 +751,7 @@ void LoctekDesk::publish_state_(uint32_t now) {
 #endif
     changed = true;
   }
-  // Moving the desk proves the child lock is off.
-  if (this->child_locked_ && this->motion_.moving(now) && this->display_text_ != "LoC") {
-    this->child_locked_ = false;
-    this->save_due_ms_ = now + 2000;
-    changed = true;
-  }
 #ifdef USE_BINARY_SENSOR
-  if (this->lock_sensor_ != nullptr && this->lock_sensor_->state != this->child_locked_)
-    this->lock_sensor_->publish_state(this->child_locked_);
   if (this->suspect_sensor_ != nullptr && this->suspect_sensor_->state != this->motion_.limits_suspect())
     this->suspect_sensor_->publish_state(this->motion_.limits_suspect());
   if (this->duty_sensor_ != nullptr && this->duty_sensor_->state != this->duty_exceeded_())
@@ -831,7 +811,6 @@ void LoctekDesk::save_state_() {
   s.scale_up = this->motion_.scale_up();
   s.scale_down = this->motion_.scale_down();
   s.limits_suspect = this->motion_.limits_suspect();
-  s.child_locked = this->child_locked_;
   for (int i = 0; i < 4; i++)
     s.preset_heights[i] = this->preset_heights_[i];
   s.upper_limit_missing = this->upper_limit_missing_;
