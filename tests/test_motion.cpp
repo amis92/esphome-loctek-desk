@@ -62,6 +62,7 @@ struct Plant {
   // A preset run by the box itself (no key held).
   bool preset{false};
   double preset_target{0};
+  bool ignore_key{false};
 
   void start_preset(double target) {
     preset = true;
@@ -71,8 +72,22 @@ struct Plant {
   void step(double dt) {
     int8_t esp_key = key;
     int8_t key = esp_key != 0 ? esp_key : handset;
-    if (key != 0 && preset)
-      preset = false;  // any key cancels a preset run
+    // Any key cancels a preset run: the box stops within ~1 cm and then ignores
+    // the key until it is released (measured on the CB80M2B).
+    if (key != 0 && preset) {
+      preset = false;
+      ignore_key = true;
+    }
+    if (ignore_key) {
+      if (key == 0) {
+        ignore_key = false;
+      } else {
+        double dv = 50 * dt;
+        v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
+        pos += v * dt;
+        return;
+      }
+    }
     if (blocked) {
       v = 0;
       return;
@@ -491,8 +506,23 @@ static void test_go_to_during_preset() {
   s.mc.go_to(s.now, 85.0f);
   Outcome o = s.run_until_idle();
   CHECK(o == Outcome::REACHED);
-  CHECK_NEAR(s.plant.pos, 85.0, 0.3);
+  CHECK_NEAR(s.plant.pos, 85.0, 0.35);
   CHECK(!s.direct_reversal);
+}
+
+static void test_go_to_during_preset_same_way() {
+  // A preset run heading down past the new target: cancel it, then a fresh press.
+  Sim s(110.0);
+  s.plant.start_preset(72.0);
+  for (int i = 0; i < 1000 && s.plant.pos > 103.0; i++)
+    s.tick();
+  s.mc.go_to(s.now, 92.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.presses == 2);  // the cancelling tap and the drive
+  CHECK(!s.direct_reversal);
+  CHECK(!s.plant.preset);
+  CHECK_NEAR(s.plant.pos, 92.0, 0.35);
 }
 
 static void test_unknown_height_wakes_display() {
@@ -568,6 +598,7 @@ int main(int argc, char **argv) {
   test_guard_when_limits_suspect();
   test_stop_cancels_preset();
   test_go_to_during_preset();
+  test_go_to_during_preset_same_way();
   test_unknown_height_wakes_display();
   test_restored_height();
   test_idle_without_frames_stays_idle();

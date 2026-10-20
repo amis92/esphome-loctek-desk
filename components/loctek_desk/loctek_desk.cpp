@@ -385,6 +385,7 @@ void LoctekDesk::go_to(float cm) {
 
 void LoctekDesk::stop() {
   ESP_LOGI(TAG, "Stop");
+  this->pending_preset_ = -1;  // a stopped preset run says nothing about the preset
   if (this->script_waiting_)
     this->cancel_script_("stop");
   if (this->script_active_) {
@@ -624,11 +625,14 @@ void LoctekDesk::service_motion_(uint32_t now) {
 
   // Learn where a preset we pressed took the desk.
   if (this->pending_preset_ >= 0) {
+    // The key sequence stamps pending_preset_ms_ later than this loop's `now`.
+    int32_t age = static_cast<int32_t>(now - this->pending_preset_ms_);
+    if (age < 0)
+      age = 0;
     bool mv = this->motion_.moving(now);
     if (mv)
       this->preset_moved_ = true;
-    bool done = !mv && this->motion_.phase() == motion::Phase::IDLE &&
-                (this->preset_moved_ || now - this->pending_preset_ms_ > 3000);
+    bool done = !mv && this->motion_.phase() == motion::Phase::IDLE && (this->preset_moved_ || age > 3000);
     if (done) {
       int i = this->pending_preset_;
       this->pending_preset_ = -1;
@@ -639,7 +643,7 @@ void LoctekDesk::service_motion_(uint32_t now) {
         this->publish_preset_(i);
         this->save_due_ms_ = now + 1000;
       }
-    } else if (now - this->pending_preset_ms_ > 60000) {
+    } else if (age > 60000) {
       this->pending_preset_ = -1;
     }
   }

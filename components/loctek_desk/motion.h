@@ -68,6 +68,7 @@ struct Config {
   uint32_t settle_coarse_ms{1300};  // the same with the whole-cm display
   uint32_t wait_timeout_ms{20000};  // waiting for someone else's motion to end
   uint32_t tap_ms{120};
+  uint32_t min_press_ms{100};  // a press shorter than this may not register (and cancel a preset run)
   uint8_t max_corrections{2};
   // Guard against the box running past the limits (e.g. its own limits were lost
   // in a reset) while someone else moves the desk:

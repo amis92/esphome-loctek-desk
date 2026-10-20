@@ -222,8 +222,10 @@ void MotionController::go_to(uint32_t now, float target) {
       this->phase_since_ms_ = now;
       break;
     case Phase::EXTERNAL:
-      // The box is running a preset; a key press in the same direction cancels it
-      // without a jolt, then the desk ramps down and we drive from there.
+      // The box is running a preset. Any key cancels it (the box stops within
+      // ~1 cm) and then ignores that key until it is released, so holding a key
+      // can't take the run over: tap to cancel, and drive with a fresh press
+      // once the desk stands still.
       this->start_tap_(now, this->external_dir_ != 0 ? this->external_dir_ : 1, Outcome::NONE);
       break;
     case Phase::DRIVE: {
@@ -466,7 +468,7 @@ int8_t MotionController::update(uint32_t now) {
       }
       float final_pos = est + this->drive_dir_ * coast;
       bool arrive = this->drive_dir_ > 0 ? final_pos >= this->target_ : final_pos <= this->target_;
-      if (arrive) {
+      if (arrive && since_start >= this->cfg_.min_press_ms) {
         this->release_(now, Outcome::NONE);
         return 0;
       }
