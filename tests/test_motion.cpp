@@ -1,0 +1,540 @@
+// Motion controller tests against a simulated desk.
+//
+// The simulated desk follows what the real one did on the serial port
+// (CB80M2B control box, 2026-10-20): ~0.15 s before it starts, ~1.2 s soft
+// start to ~7.4 cm/s, after a release it keeps its speed ~0.2 s and then ramps
+// down; display frames every 50-70 ms while the display is awake (10 s after
+// the last key), 0.1 cm steps below 100 cm and rounded whole cm from 100 cm.
+#include "../components/loctek_desk/motion.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <deque>
+#include <utility>
+
+using namespace esphome::loctek_desk::motion;
+
+static int failures = 0;
+static bool trace = false;
+#define CHECK(cond)                                                  \
+  do {                                                               \
+    if (!(cond)) {                                                   \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      failures++;                                                    \
+    }                                                                \
+  } while (0)
+#define CHECK_NEAR(a, b, tol)                                                                      \
+  do {                                                                                             \
+    double _a = (a), _b = (b);                                                                     \
+    if (std::fabs(_a - _b) > (tol)) {                                                              \
+      std::printf("FAIL %s:%d: %s = %.3f, want %.3f +- %.3f\n", __FILE__, __LINE__, #a, _a, _b,   \
+                  (double) (tol));                                                                 \
+      failures++;                                                                                  \
+    }                                                                                              \
+  } while (0)
+
+// Tuned so a release at full speed coasts ~2.4 cm, as measured.
+struct Plant {
+  double pos{80};
+  double v{0};
+  double vmax{7.4};
+  double accel{7.5};
+  double jerk_time{0.3};  // the ramp-up starts gently
+  double decel{20};
+  double reaction{0.12};
+  double press_delay{0.15};
+  double lo{70.0}, hi{115.0};  // the control box's own limits
+  double limit_decel{11};      // it brakes over the last ~2.5 cm before a limit (measured: the steps
+                               // 112-113-114-115 took 105, 184 and 359 ms)
+  double limit_v{1e9};
+  bool blocked{false};
+  int8_t key{0};      // from the ESP
+  int8_t handset{0};  // someone holding a handset key
+  double pressed_for{0};
+  double released_for{1e9};
+  // A preset run by the box itself (no key held).
+  bool preset{false};
+  double preset_target{0};
+
+  void start_preset(double target) {
+    preset = true;
+    preset_target = target;
+  }
+
+  void step(double dt) {
+    int8_t esp_key = key;
+    int8_t key = esp_key != 0 ? esp_key : handset;
+    if (key != 0 && preset)
+      preset = false;  // any key cancels a preset run
+    if (blocked) {
+      v = 0;
+      return;
+    }
+    if (key != 0) {
+      released_for = 0;
+      pressed_for += dt;
+      if (v * key < 0)
+        v = 0;
+      if (pressed_for > press_delay) {
+        double ramp = std::min(1.0, (pressed_for - press_delay) / jerk_time);
+        v += key * accel * ramp * dt;
+        if (std::fabs(v) > vmax)
+          v = key * vmax;
+      }
+    } else if (preset) {
+      int8_t dir = preset_target > pos ? 1 : -1;
+      double remaining = std::fabs(preset_target - pos);
+      double stop_dist = v * v / (2 * decel) + std::fabs(v) * dt;
+      bool heading_there = v == 0 || (v > 0) == (dir > 0);
+      if (!heading_there || remaining <= stop_dist) {
+        double dv = decel * dt;
+        v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
+        if (v == 0)
+          preset = false;
+      } else {
+        v += dir * accel * dt;
+        if (std::fabs(v) > vmax)
+          v = dir * vmax;
+      }
+    } else {
+      pressed_for = 0;
+      released_for += dt;
+      if (v != 0 && released_for > reaction) {
+        double dv = decel * dt;
+        v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
+      }
+    }
+    // Slow down for the limits, whatever key is held.
+    if (v > 0 && hi - pos <= v * v / (2 * limit_decel) + v * dt) {
+      limit_v = std::max(0.3, std::min(v, limit_v) - limit_decel * dt);
+      v = limit_v;
+    } else if (v < 0 && pos - lo <= v * v / (2 * limit_decel) - v * dt) {
+      limit_v = std::max(0.3, std::min(-v, limit_v) - limit_decel * dt);
+      v = -limit_v;
+    } else {
+      limit_v = 1e9;
+    }
+    pos += v * dt;
+    if (pos >= hi && v > 0) {
+      pos = hi;
+      v = 0;
+      preset = false;
+    }
+    if (pos <= lo && v < 0) {
+      pos = lo;
+      v = 0;
+      preset = false;
+    }
+  }
+
+  double shown() const {
+    if (pos >= 99.95)
+      return std::floor(pos + 0.5);
+    return std::round(pos * 10) / 10;
+  }
+};
+
+struct Sim {
+  Plant plant;
+  MotionController mc;
+  uint32_t now{100000};
+  uint32_t next_frame{0};
+  uint32_t display_awake_until{0};
+  bool frames_enabled{true};
+  bool alt{false};
+  std::deque<std::pair<uint32_t, int8_t>> wire;  // key frames on their way to the box
+  int8_t out{0};
+  int presses{0};
+  bool direct_reversal{false};
+  uint32_t last_release_ms{0};
+  double max_pos{0}, min_pos{1000};
+
+  explicit Sim(double start, Config cfg = Config{}) {
+    plant.pos = start;
+    mc.set_config(cfg);
+    // The display is awake at the start, so the controller knows the height.
+    display_awake_until = now + 10000;
+    run(300);
+  }
+
+  void tick() {
+    now += 10;
+    if (plant.key != 0 || plant.v != 0)
+      display_awake_until = now + 10000;
+    if (frames_enabled && now < display_awake_until && now >= next_frame) {
+      mc.height_sample(now, static_cast<float>(plant.shown()));
+      next_frame = now + (alt ? 50 : 70);
+      alt = !alt;
+    }
+    Phase before = mc.phase();
+    int8_t k = mc.update(now);
+    if (trace && (k != out || mc.phase() != before))
+      std::printf("  t=%6u pos=%7.2f shown=%6.1f v=%5.2f est=%7.2f phase=%s key=%d tgt=%.1f\n", now - 100000,
+                  plant.pos, plant.shown(), plant.v, mc.estimate(now), phase_name(mc.phase()), k, mc.target());
+    if (k != out) {
+      if (k != 0 && out != 0)
+        direct_reversal = true;
+      if (k != 0)
+        presses++;
+      else
+        last_release_ms = now;
+      out = k;
+    }
+    // Key frames go out on the box's polls, up to ~40 ms later.
+    wire.emplace_back(now + 40, k);
+    while (!wire.empty() && wire.front().first <= now) {
+      plant.key = wire.front().second;
+      wire.pop_front();
+    }
+    plant.step(0.010);
+    max_pos = std::max(max_pos, plant.pos);
+    min_pos = std::min(min_pos, plant.pos);
+  }
+
+  void run(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 10)
+      tick();
+  }
+
+  // Runs until the controller is idle (and stays idle) or the time runs out.
+  Outcome run_until_idle(uint32_t max_ms = 60000) {
+    Outcome o = Outcome::NONE;
+    for (uint32_t t = 0; t < max_ms; t += 10) {
+      tick();
+      Outcome got = mc.take_outcome();
+      if (got != Outcome::NONE)
+        o = got;
+      if (o != Outcome::NONE && !mc.busy())
+        break;
+    }
+    run(200);
+    return o;
+  }
+};
+
+static void test_up_to_target() {
+  Sim s(73.0);
+  s.mc.go_to(s.now, 90.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 90.0, 0.35);
+  CHECK(!s.direct_reversal);
+  CHECK(s.presses <= 2);
+}
+
+static void test_down_to_target() {
+  Sim s(98.0);
+  s.mc.go_to(s.now, 75.4f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 75.4, 0.3);
+  CHECK(!s.direct_reversal);
+}
+
+static void test_coarse_display_target() {
+  Sim s(80.0);
+  s.mc.go_to(s.now, 108.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.plant.shown() == 108.0);
+}
+
+static void test_never_above_max_even_without_box_limit() {
+  Sim s(85.0);
+  s.plant.hi = 125.0;  // the box lost its own upper limit
+  s.mc.go_to(s.now, 130.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.mc.target() == 115.0f);
+  CHECK(s.max_pos <= 115.3);
+  CHECK(s.max_pos >= 114.4);
+}
+
+static void test_never_below_min() {
+  Sim s(80.0);
+  s.plant.lo = 60.0;
+  s.mc.go_to(s.now, 50.0f);
+  s.run_until_idle();
+  CHECK(s.min_pos >= 69.7);
+}
+
+static void test_short_move() {
+  Sim s(80.0);
+  s.mc.go_to(s.now, 80.8f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 80.8, 0.3);
+}
+
+static void test_already_there() {
+  Sim s(80.0);
+  s.mc.go_to(s.now, 80.1f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.presses == 0);
+}
+
+static void test_retarget_reverse_without_jerk() {
+  Sim s(75.0);
+  s.mc.go_to(s.now, 100.0f);
+  for (int i = 0; i < 1000 && s.plant.pos < 85.0; i++)
+    s.tick();
+  s.mc.go_to(s.now, 78.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(!s.direct_reversal);
+  CHECK_NEAR(s.plant.pos, 78.0, 0.3);
+}
+
+static void test_retarget_same_direction() {
+  Sim s(75.0);
+  s.mc.go_to(s.now, 85.0f);
+  s.run(1500);
+  s.mc.go_to(s.now, 95.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 95.0, 0.3);
+  CHECK(s.presses <= 2);
+}
+
+static void test_stop_releases_at_once() {
+  Sim s(75.0);
+  s.mc.go_to(s.now, 110.0f);
+  s.run(1500);
+  CHECK(s.out == 1);
+  uint32_t asked = s.now;
+  s.mc.stop(s.now);
+  s.tick();
+  CHECK(s.out == 0);
+  CHECK(s.last_release_ms - asked <= 10);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::STOPPED);
+  CHECK(!s.mc.busy());
+}
+
+static void test_no_frames_while_driving() {
+  Config cfg;
+  Sim s(75.0, cfg);
+  s.mc.go_to(s.now, 110.0f);
+  s.run(1000);
+  s.frames_enabled = false;
+  uint32_t cut = s.now;
+  for (int i = 0; i < 300 && s.out != 0; i++)
+    s.tick();
+  CHECK(s.out == 0);
+  CHECK(s.last_release_ms - cut <= cfg.stale_ms + 20);
+  s.frames_enabled = true;
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::NO_HEIGHT);
+}
+
+static void test_stall() {
+  Sim s(75.0);
+  s.plant.blocked = true;
+  s.mc.go_to(s.now, 90.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::STALLED);
+  CHECK(s.out == 0);
+}
+
+static void test_box_limit_below_target() {
+  Sim s(100.0);
+  s.plant.hi = 110.0;  // the box stops earlier than the firmware's limit
+  s.mc.go_to(s.now, 114.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::LIMIT);
+  CHECK(s.out == 0);
+}
+
+static void test_learns_coast() {
+  Sim s(75.0);
+  s.plant.decel = 9.0;  // coasts much further than the starting model assumes
+  float targets[] = {95.0f, 76.0f, 94.0f, 77.0f, 93.0f, 78.0f, 92.0f, 79.0f};
+  for (float t : targets) {
+    s.mc.go_to(s.now, t);
+    s.run_until_idle();
+    if (trace)
+      std::printf("  -> target %.1f pos %.2f scales %.3f %.3f\n", t, s.plant.pos, s.mc.scale_up(),
+                  s.mc.scale_down());
+  }
+  CHECK(s.mc.take_learned());
+  CHECK(s.mc.scale_up() > 1.0f);
+  CHECK(s.mc.scale_down() > 1.0f);
+  // After learning, a long move lands without corrections.
+  s.presses = 0;
+  s.mc.go_to(s.now, 96.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.presses == 1);
+  CHECK_NEAR(s.plant.pos, 96.0, 0.35);
+}
+
+static void test_external_motion_is_seen() {
+  Sim s(80.0);
+  s.plant.start_preset(95.0);
+  bool saw_external = false;
+  for (int i = 0; i < 800; i++) {
+    s.tick();
+    if (s.mc.phase() == Phase::EXTERNAL)
+      saw_external = true;
+    if (trace && i % 50 == 0)
+      std::printf("  i=%d pos=%.2f v=%.2f preset=%d shown=%.1f mv=%d spd=%.2f\n", i, s.plant.pos, s.plant.v,
+                  s.plant.preset, s.plant.shown(), s.mc.moving(s.now), s.mc.speed(s.now));
+  }
+  CHECK(saw_external);
+  CHECK(s.mc.phase() == Phase::IDLE);
+  CHECK(s.out == 0);
+  CHECK(s.presses == 0);
+}
+
+static void test_guard_stops_runaway_preset() {
+  Sim s(100.0);
+  s.plant.hi = 125.0;  // limits lost after a reset
+  s.plant.start_preset(122.0);
+  Outcome o = s.run_until_idle(20000);
+  CHECK(o == Outcome::GUARD);
+  CHECK(s.max_pos < 116.0);
+  CHECK(s.mc.limits_suspect());
+}
+
+static void test_guard_leaves_box_limit_alone() {
+  // The box's own limit at 115 works: someone holds Up on the handset until it stops.
+  Sim s(100.0);
+  s.plant.handset = 1;
+  for (int i = 0; i < 600; i++) {
+    s.tick();
+    if (trace && s.plant.pos > 112.5 && i % 3 == 0)
+      std::printf("  pos=%.2f v=%.2f shown=%.0f est=%.2f spd=%.2f\n", s.plant.pos, s.plant.v, s.plant.shown(),
+                  s.mc.estimate(s.now), s.mc.speed(s.now));
+    CHECK(s.out == 0);
+    if (s.out != 0)
+      break;
+  }
+  s.plant.handset = 0;
+  s.run(3000);
+  CHECK(s.mc.take_outcome() == Outcome::NONE);
+  CHECK(!s.mc.limits_suspect());
+  CHECK_NEAR(s.plant.pos, 115.0, 0.01);
+}
+
+static void test_guard_when_limits_suspect() {
+  Sim s(90.0);
+  s.plant.hi = 125.0;
+  s.mc.set_limits_suspect(true);
+  s.plant.start_preset(112.0);
+  Outcome o = s.run_until_idle(20000);
+  CHECK(o == Outcome::GUARD);
+  CHECK(s.max_pos < 107.5);
+  // Our own commands still reach the configured limit.
+  s.mc.go_to(s.now, 114.0f);
+  o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.plant.shown() == 114.0);
+}
+
+static void test_stop_cancels_preset() {
+  Sim s(80.0);
+  s.plant.start_preset(110.0);
+  s.run(1500);
+  CHECK(s.mc.phase() == Phase::EXTERNAL);
+  s.mc.stop(s.now);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::STOPPED);
+  CHECK(s.plant.pos < 100.0);
+  CHECK(!s.plant.preset);
+}
+
+static void test_go_to_during_preset() {
+  Sim s(80.0);
+  s.plant.start_preset(110.0);
+  s.run(1200);
+  s.mc.go_to(s.now, 85.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 85.0, 0.3);
+  CHECK(!s.direct_reversal);
+}
+
+static void test_unknown_height_wakes_display() {
+  MotionController probe;
+  Sim s(80.0);
+  // A fresh controller that never saw a frame, with the display asleep.
+  s.mc = MotionController();
+  s.mc.set_config(Config{});
+  s.display_awake_until = 0;
+  s.mc.go_to(s.now, 90.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 90.0, 0.35);
+  (void) probe;
+}
+
+static void test_restored_height() {
+  Sim s(80.0);
+  s.mc = MotionController();
+  s.mc.set_config(Config{});
+  s.mc.restore_height(80.0f);
+  s.display_awake_until = 0;
+  CHECK(s.mc.has_height());
+  CHECK(!s.mc.height_live());
+  s.mc.go_to(s.now, 92.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::REACHED);
+  CHECK_NEAR(s.plant.pos, 92.0, 0.3);
+}
+
+static void test_idle_without_frames_stays_idle() {
+  Sim s(80.0);
+  s.display_awake_until = s.now;  // display goes to sleep
+  s.run(30000);
+  CHECK(s.mc.phase() == Phase::IDLE);
+  CHECK(s.presses == 0);
+}
+
+#include <cstring>
+#include <map>
+#include <string>
+
+int main(int argc, char **argv) {
+  std::map<std::string, void (*)()> named = {
+      {"up", test_up_to_target},          {"external", test_external_motion_is_seen},
+      {"unknown", test_unknown_height_wakes_display}, {"learn", test_learns_coast},
+      {"guard", test_guard_stops_runaway_preset},     {"preset_goto", test_go_to_during_preset},
+      {"short", test_short_move},          {"down", test_down_to_target},
+      {"limit", test_guard_leaves_box_limit_alone}};
+  if (argc > 1) {
+    trace = true;
+    named[argv[1]]();
+    return failures != 0;
+  }
+  test_up_to_target();
+  test_down_to_target();
+  test_coarse_display_target();
+  test_never_above_max_even_without_box_limit();
+  test_never_below_min();
+  test_short_move();
+  test_already_there();
+  test_retarget_reverse_without_jerk();
+  test_retarget_same_direction();
+  test_stop_releases_at_once();
+  test_no_frames_while_driving();
+  test_stall();
+  test_box_limit_below_target();
+  test_learns_coast();
+  test_external_motion_is_seen();
+  test_guard_stops_runaway_preset();
+  test_guard_leaves_box_limit_alone();
+  test_guard_when_limits_suspect();
+  test_stop_cancels_preset();
+  test_go_to_during_preset();
+  test_unknown_height_wakes_display();
+  test_restored_height();
+  test_idle_without_frames_stays_idle();
+  if (failures == 0) {
+    std::printf("all motion tests passed\n");
+    return 0;
+  }
+  std::printf("%d motion failure(s)\n", failures);
+  return 1;
+}
