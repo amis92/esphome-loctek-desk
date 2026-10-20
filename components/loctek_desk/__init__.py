@@ -2,9 +2,9 @@
 
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import uart
+from esphome.components import time as time_, uart
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_MAX_VALUE, CONF_MIN_VALUE
+from esphome.const import CONF_ID, CONF_MAX_VALUE, CONF_MIN_VALUE, CONF_TIME_ID
 
 CODEOWNERS = ["@amis92"]
 DEPENDENCIES = ["uart"]
@@ -54,8 +54,8 @@ CONFIG_SCHEMA = cv.All(
                 cv.Range(min=cv.TimePeriod(milliseconds=20), max=cv.TimePeriod(milliseconds=200)),
             ),
             cv.Optional(CONF_RELEASE_FRAMES, default=6): cv.int_range(min=1, max=50),
-            # Motor running time allowed per 20 minutes before the firmware refuses
-            # new moves (the CB80M2B box is rated 2 min on, 18 min off).
+            # Motor heat budget: seconds of running the firmware allows before it
+            # refuses new moves. It drains at the box's 2 min on / 18 min off rating.
             cv.Optional(CONF_DUTY_LIMIT, default="110s"): cv.All(
                 cv.positive_time_period_seconds,
                 cv.Range(max=cv.TimePeriod(seconds=1200)),
@@ -65,6 +65,8 @@ CONFIG_SCHEMA = cv.All(
                 cv.Range(min=cv.TimePeriod(milliseconds=50), max=cv.TimePeriod(milliseconds=1000)),
             ),
             cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
+            # A wall clock lets the duty cycle count cooling while the ESP was off.
+            cv.Optional(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -100,6 +102,8 @@ async def to_code(config):
     cg.add(var.set_duty_limit(config[CONF_DUTY_LIMIT].total_seconds))
     cg.add(var.set_preset_tap_ms(config[CONF_PRESET_TAP]))
     cg.add(var.set_log_frames(config[CONF_LOG_FRAMES]))
+    if time_id := config.get(CONF_TIME_ID):
+        cg.add(var.set_clock(await cg.get_variable(time_id)))
 
 
 def hub_config(desk_id):

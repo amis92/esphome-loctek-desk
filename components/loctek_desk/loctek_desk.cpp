@@ -98,8 +98,17 @@ void LoctekDesk::setup() {
   if (this->moving_sensor_ != nullptr)
     this->moving_sensor_->publish_initial_state(false);
 #endif
+  this->heat_pref_ = global_preferences->make_preference<HeatSaved>(fnv1_hash("loctek_desk_heat"));
+  HeatSaved hs{};
+  if (this->heat_pref_.load(&hs) && hs.level >= 0 && hs.level < 2000) {
+    this->heat_.restore(hs.level, 0);
+    this->heat_saved_level_ = hs.level;
+    // Credit the cooling while we were off once the wall clock is known.
+    if (hs.epoch > 1600000000u)
+      this->heat_restore_epoch_ = hs.epoch;
+    ESP_LOGI(TAG, "Restored motor heat %.0f s", hs.level);
+  }
   this->stats_since_ = millis();
-  this->duty_last_ms_ = millis();
 }
 
 void LoctekDesk::dump_config() {
@@ -111,7 +120,8 @@ void LoctekDesk::dump_config() {
                 this->release_frames_);
   ESP_LOGCONFIG(TAG, "  Sense UART: %s", this->sense_uart_ != nullptr ? "yes" : "no");
   ESP_LOGCONFIG(TAG, "  Height range: %.1f - %.1f cm", this->motion_cfg_.min_height, this->motion_cfg_.max_height);
-  ESP_LOGCONFIG(TAG, "  Duty limit: %" PRIu32 " s per 20 min", this->duty_limit_s_);
+  ESP_LOGCONFIG(TAG, "  Duty limit: %.0f s of motor heat (2 min on, 18 off); now %.0f s", this->heat_.limit(),
+                this->heat_.level());
   ESP_LOGCONFIG(TAG, "  Coast factors: up %.2f, down %.2f", this->motion_.scale_up(), this->motion_.scale_down());
   ESP_LOGCONFIG(TAG, "  Box limits: %s", this->motion_.limits_suspect() ? "SUSPECT" : "trusted");
 #ifdef USE_SENSOR
@@ -201,10 +211,10 @@ void LoctekDesk::handle_display_(const uint8_t seg[3], uint32_t now) {
   if (this->display_sensor_ != nullptr)
     this->display_sensor_->publish_state(this->display_text_);
 #endif
-  if (d.numeric || d.blank) {
-    this->display_error_ = false;
+  if (d.numeric)
+    this->display_error_ = false;  // a blank display (it sleeps) says nothing either way
+  if (d.numeric || d.blank)
     return;
-  }
   ESP_LOGI(TAG, "Display shows '%s'", d.text);
   if (is_error_display(this->display_text_)) {
     ESP_LOGW(TAG, "Control box error %s", d.text);
@@ -363,15 +373,8 @@ void LoctekDesk::update_wake_pin_(uint32_t now) {
 void LoctekDesk::go_to(float cm) {
   if (std::isnan(cm))
     return;
-  if (this->duty_exceeded_()) {
-    ESP_LOGW(TAG, "Not moving to %.1f cm: the motors ran %" PRIu32 " s in the last 20 min", cm,
-             this->duty_seconds_());
-#ifdef USE_TEXT_SENSOR
-    if (this->result_sensor_ != nullptr)
-      this->result_sensor_->publish_state("duty_cycle");
-#endif
+  if (this->refuse_on_error_("moving") || !this->duty_allows_(cm, "moving"))
     return;
-  }
   if (this->script_active_) {
     ESP_LOGW(TAG, "Not moving: '%s' is in progress", this->script_name_);
     return;
@@ -386,6 +389,22 @@ void LoctekDesk::go_to(float cm) {
   ESP_LOGI(TAG, "Go to %.1f cm (from %.1f)", target, this->height());
   this->pending_preset_ = -1;
   this->motion_.go_to(millis(), target);
+  this->notify_state_();
+}
+
+void LoctekDesk::creep_to(float cm) {
+  if (std::isnan(cm) || this->script_active_ || this->refuse_on_error_("creeping") ||
+      !this->duty_allows_(cm, "creeping"))
+    return;
+  if (this->script_waiting_)
+    this->cancel_script_("a new target");
+  if (this->raw_active_) {
+    this->sender_release_();
+    this->raw_active_ = false;
+  }
+  ESP_LOGI(TAG, "Creep to %.1f cm (from %.1f)", cm, this->height());
+  this->pending_preset_ = -1;
+  this->motion_.creep_to(millis(), cm);
   this->notify_state_();
 }
 
@@ -405,6 +424,9 @@ void LoctekDesk::stop() {
 }
 
 void LoctekDesk::run_action(DeskAction action) {
+  bool harmless = action == ACTION_STOP || action == ACTION_WAKE || action == ACTION_CLEAR_LIMITS_SUSPECT;
+  if (!harmless && this->refuse_on_error_("pressing keys"))
+    return;
   switch (action) {
     case ACTION_STOP:
       this->stop();
@@ -415,10 +437,9 @@ void LoctekDesk::run_action(DeskAction action) {
     case ACTION_PRESET_3:
     case ACTION_PRESET_4: {
       int i = action - ACTION_PRESET_1;
-      if (this->duty_exceeded_()) {
-        ESP_LOGW(TAG, "Not running preset %d: duty cycle", i + 1);
+      float to = std::isnan(this->preset_heights_[i]) ? this->max_height() : this->preset_heights_[i];
+      if (!this->duty_allows_(to, "running the preset"))
         return;
-      }
       static const char *const names[] = {"preset 1", "preset 2", "preset 3", "preset 4"};
       this->start_script_(
           names[i], {{PRESET_KEYS[i], this->preset_tap_ms_, 0}},
@@ -476,13 +497,17 @@ void LoctekDesk::run_action(DeskAction action) {
         ESP_LOGW(TAG, "Not setting a limit: the desk must stand still with a known height");
         return;
       }
-      // Never let the box's limits allow more than the firmware's own range.
-      if (upper && h > this->max_height() + 0.05f) {
-        ESP_LOGW(TAG, "Not setting the upper limit at %.1f cm: above the configured %.1f", h, this->max_height());
+      // Never let the box's limits allow more than the firmware's own range, and
+      // only set each one near its own end of travel.
+      static constexpr float LIMIT_BAND = 5.0f;
+      if (upper && (h > this->max_height() + 0.05f || h < this->max_height() - LIMIT_BAND)) {
+        ESP_LOGW(TAG, "Not setting the upper limit at %.1f cm: it must be within %.0f cm below %.1f", h, LIMIT_BAND,
+                 this->max_height());
         return;
       }
-      if (!upper && h < this->min_height() - 0.05f) {
-        ESP_LOGW(TAG, "Not setting the lower limit at %.1f cm: below the configured %.1f", h, this->min_height());
+      if (!upper && (h < this->min_height() - 0.05f || h > this->min_height() + LIMIT_BAND)) {
+        ESP_LOGW(TAG, "Not setting the lower limit at %.1f cm: it must be within %.0f cm above %.1f", h, LIMIT_BAND,
+                 this->min_height());
         return;
       }
       uint16_t keys = proto::KEY_M | (upper ? proto::KEY_P2 : proto::KEY_P1);
@@ -695,26 +720,69 @@ void LoctekDesk::on_outcome_(motion::Outcome outcome, uint32_t now) {
 // ================================================================ duty cycle
 
 void LoctekDesk::track_duty_(uint32_t now) {
-  uint32_t minute = now / 60000;
-  if (minute != this->duty_minute_) {
-    uint32_t gap = minute - this->duty_minute_;
-    for (uint32_t i = 1; i <= gap && i <= 20; i++)
-      this->duty_ms_[(this->duty_minute_ + i) % 20] = 0;
-    this->duty_minute_ = minute;
+  bool running = this->motion_.moving(now) || this->motion_.phase() == motion::Phase::DRIVE;
+  this->heat_.update(now, running);
+  if (this->heat_restore_epoch_ != 0) {
+    uint32_t e = this->epoch_now_();
+    if (e != 0) {
+      // Off-time since the last save; the time since boot is already counted.
+      float off = static_cast<float>(e) - this->heat_restore_epoch_ - millis() / 1000.0f;
+      if (off > 0) {
+        this->heat_.cool_for(off);
+        ESP_LOGI(TAG, "Motors rested %.0f s while the ESP was off; heat now %.0f s", off, this->heat_.level());
+      }
+      this->heat_restore_epoch_ = 0;
+    }
   }
-  uint32_t dt = now - this->duty_last_ms_;
-  this->duty_last_ms_ = now;
-  if (dt < 1000 && this->motion_.moving(now)) {
-    uint16_t &slot = this->duty_ms_[minute % 20];
-    slot = static_cast<uint16_t>(std::min<uint32_t>(60000, slot + dt));
-  }
+  bool stopped = this->was_moving_ && !running;
+  this->was_moving_ = running;
+  float change = std::fabs(this->heat_.level() - this->heat_saved_level_);
+  if ((stopped && change >= 0.5f) || (change >= 5.0f && now - this->heat_saved_ms_ > 60000))
+    this->save_heat_(now);
 }
 
-uint32_t LoctekDesk::duty_seconds_() const {
-  uint32_t ms = 0;
-  for (uint16_t m : this->duty_ms_)
-    ms += m;
-  return ms / 1000;
+void LoctekDesk::save_heat_(uint32_t now) {
+  HeatSaved s{this->heat_.level(), this->epoch_now_()};
+  this->heat_pref_.save(&s);
+  this->heat_saved_level_ = s.level;
+  this->heat_saved_ms_ = now;
+}
+
+uint32_t LoctekDesk::epoch_now_() const {
+#ifdef USE_TIME
+  if (this->clock_ != nullptr) {
+    auto t = this->clock_->now();
+    if (t.is_valid())
+      return static_cast<uint32_t>(t.timestamp);
+  }
+#endif
+  return 0;
+}
+
+bool LoctekDesk::duty_allows_(float cm, const char *what) {
+  // A full-speed move covers ~7 cm/s, plus the soft start and stop.
+  float dist = this->motion_.has_height() ? std::fabs(cm - this->height()) : 45.0f;
+  float seconds = dist / 7.0f + 1.5f;
+  if (this->heat_.allows(seconds))
+    return true;
+  ESP_LOGW(TAG, "Not %s: the motors need %.0f s more rest (duty cycle %.0f of %.0f s)", what,
+           this->heat_.wait_for(seconds), this->heat_.level(), this->heat_.limit());
+#ifdef USE_TEXT_SENSOR
+  if (this->result_sensor_ != nullptr)
+    this->result_sensor_->publish_state("duty_cycle");
+#endif
+  return false;
+}
+
+bool LoctekDesk::refuse_on_error_(const char *what) {
+  if (!this->display_error_)
+    return false;
+  ESP_LOGW(TAG, "Not %s: the control box shows %s", what, this->display_text_.c_str());
+#ifdef USE_TEXT_SENSOR
+  if (this->result_sensor_ != nullptr)
+    this->result_sensor_->publish_state("box_error");
+#endif
+  return true;
 }
 
 // ================================================================ state
@@ -760,7 +828,7 @@ void LoctekDesk::publish_state_(uint32_t now) {
 #ifdef USE_SENSOR
   if (this->motor_time_sensor_ != nullptr && now - this->last_duty_publish_ms_ > 10000) {
     this->last_duty_publish_ms_ = now;
-    float s = this->duty_seconds_();
+    float s = std::round(this->heat_.level());
     if (std::isnan(this->motor_time_sensor_->state) || this->motor_time_sensor_->state != s)
       this->motor_time_sensor_->publish_state(s);
   }
@@ -863,10 +931,10 @@ void LoctekDesk::log_stats() {
   int level = this->log_frames_ || this->count_bad_crc_ > 0 ? ESPHOME_LOG_LEVEL_DEBUG : ESPHOME_LOG_LEVEL_VERBOSE;
   esp_log_printf_(level, TAG, __LINE__,
                   "Stats %.1fs: rx %s| bad crc %" PRIu32 ", bad frame %" PRIu32 " | tx %" PRIu32 " | sense %" PRIu32
-                  " (echo %" PRIu32 ", other %" PRIu32 ", bad %" PRIu32 ") | motors %" PRIu32 " s/20 min | %s",
+                  " (echo %" PRIu32 ", other %" PRIu32 ", bad %" PRIu32 ") | motor heat %.0f s | %s",
                   span / 1000.0f, types, this->count_bad_crc_, this->count_bad_frame_, this->count_tx_,
                   this->count_sense_frames_, this->count_sense_echo_, this->count_sense_foreign_,
-                  this->count_sense_bad_, this->duty_seconds_(), motion::phase_name(this->motion_.phase()));
+                  this->count_sense_bad_, this->heat_.level(), motion::phase_name(this->motion_.phase()));
   this->count_bad_crc_ = this->count_bad_frame_ = this->count_tx_ = 0;
   this->count_sense_frames_ = this->count_sense_echo_ = this->count_sense_foreign_ = this->count_sense_bad_ = 0;
   this->stats_since_ = now;

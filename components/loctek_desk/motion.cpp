@@ -1,5 +1,6 @@
 #include "motion.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace esphome {
@@ -227,7 +228,21 @@ float MotionController::speed_at_ramp_(uint32_t now, float speed) const {
 // ---------------------------------------------------------------- commands
 
 void MotionController::go_to(uint32_t now, float target) {
+  // While the box's own limits may be gone, nothing stops the desk at the top
+  // but our prediction, which can be a centimetre off on the whole-cm display.
+  float hi = this->cfg_.max_height - (this->limits_suspect_ ? this->cfg_.suspect_margin : 0.0f);
+  this->target_ = clampf(target, this->cfg_.min_height, hi);
+  this->creep_ = false;
+  this->start_command_(now);
+}
+
+void MotionController::creep_to(uint32_t now, float target) {
   this->target_ = clampf(target, this->cfg_.min_height, this->cfg_.max_height);
+  this->creep_ = true;
+  this->start_command_(now);
+}
+
+void MotionController::start_command_(uint32_t now) {
   this->has_target_ = true;
   this->presses_ = 0;
   this->woke_display_ = false;
@@ -306,6 +321,7 @@ void MotionController::finish_(Outcome outcome) {
   this->pending_ = Outcome::NONE;
   this->presses_ = 0;
   this->woke_display_ = false;
+  this->creep_ = false;
 }
 
 bool MotionController::within_tolerance_(float shown, float target) const {
@@ -327,6 +343,31 @@ int8_t MotionController::begin_drive_(uint32_t now) {
     return 0;
   }
   float error = std::fabs(this->target_ - this->shown_);
+  if (this->creep_) {
+    // Creeping: one small step at a time, only towards the target, until the
+    // display reaches it.
+    if (this->presses_ == 0)
+      this->drive_dir_ = this->target_ > this->shown_ ? 1 : -1;
+    bool there = this->drive_dir_ > 0 ? this->shown_ >= this->target_ - 0.001f
+                                      : this->shown_ <= this->target_ + 0.001f;
+    if (there || this->presses_ >= this->cfg_.max_creep_steps) {
+      this->finish_(there ? Outcome::REACHED : Outcome::NEAR);
+      return 0;
+    }
+    if (this->presses_ == 0) {
+      this->creep_ms_ = this->cfg_.creep_press_ms;
+    } else {
+      float moved = std::fabs(this->shown_ - this->timed_from_);
+      uint32_t cap = coarse(this->shown_) ? this->cfg_.creep_press_max_coarse_ms : this->cfg_.creep_press_max_ms;
+      if (moved > 0.4f)
+        this->creep_ms_ = std::max<uint32_t>(this->cfg_.min_press_ms, this->creep_ms_ * 6 / 10);
+      else if (moved < 0.1f)
+        this->creep_ms_ = std::min<uint32_t>(cap, this->creep_ms_ + 50);
+      this->creep_ms_ = std::min(this->creep_ms_, cap);
+    }
+    this->start_press_(now, this->creep_ms_);
+    return this->drive_dir_;
+  }
   if (this->within_tolerance_(this->shown_, this->target_)) {
     this->finish_(Outcome::REACHED);
     return 0;
@@ -345,27 +386,45 @@ int8_t MotionController::begin_drive_(uint32_t now) {
   }
   this->last_error_ = error;
   this->drive_dir_ = this->target_ > this->shown_ ? 1 : -1;
-  // From standstill the display lags too much to steer a short move, so short
-  // moves and corrections are presses timed from the learned short-press curve.
-  this->timed_ = this->presses_ > 0 || error < this->cfg_.short_move;
-  if (this->timed_) {
-    float gain = this->gain_[this->drive_dir_ > 0 ? 0 : 1];
-    float t = this->cfg_.correction_delay_s + std::sqrt(error / gain);
-    uint32_t ms = clampf(t * 1000.0f, this->cfg_.min_press_ms, this->cfg_.max_correction_ms);
-    this->timed_until_ms_ = now + ms;
-    this->timed_s_ = ms / 1000.0f;
-    this->timed_from_ = this->shown_;
+  // From standstill the display lags too much to steer a short move (and from
+  // 100 cm its whole-cm steps are too coarse), so short moves and corrections
+  // are presses timed from the learned short-press curve.
+  bool coarse_region = coarse(this->shown_) || coarse(this->target_);
+  float short_move = coarse_region ? this->cfg_.short_move_coarse : this->cfg_.short_move;
+  if (this->presses_ > 0 || error < short_move) {
+    this->start_timed_(now, error);
+  } else {
+    this->timed_ = false;
+    this->presses_++;
+    this->drive_start_ms_ = now;
+    this->phase_ = Phase::DRIVE;
+    this->phase_since_ms_ = now;
   }
+  return this->drive_dir_;
+}
+
+void MotionController::start_timed_(uint32_t now, float distance) {
+  float gain = this->gain_[this->drive_dir_ > 0 ? 0 : 1];
+  float t = this->cfg_.correction_delay_s + std::sqrt(distance / gain);
+  this->start_press_(now, clampf(t * 1000.0f, this->cfg_.min_press_ms, this->cfg_.max_correction_ms));
+}
+
+void MotionController::start_press_(uint32_t now, uint32_t ms) {
+  this->timed_ = true;
+  this->timed_until_ms_ = now + ms;
+  this->timed_s_ = ms / 1000.0f;
+  this->timed_from_ = this->shown_;
   this->presses_++;
   this->drive_start_ms_ = now;
   this->phase_ = Phase::DRIVE;
   this->phase_since_ms_ = now;
-  return this->drive_dir_;
 }
 
 void MotionController::learn_() {
   if (this->release_timed_) {
     this->release_timed_ = false;
+    if (this->creep_)
+      return;  // creep presses are deliberately not sized by the curve
     // How far did the timed press move the desk?
     float moved = std::fabs(this->shown_ - this->timed_from_);
     float eff = this->timed_s_ - this->cfg_.correction_delay_s;
@@ -511,6 +570,22 @@ int8_t MotionController::update(uint32_t now) {
           return 0;
         }
         return this->drive_dir_;
+      }
+      // During the soft start the display steps are too sparse (and the first
+      // speed after a pause is meaningless), so also go by where the ramp should
+      // have taken the desk. Erring this way only stops the desk early.
+      float t = since_start / 1000.0f - this->cfg_.start_delay_s;
+      if (t > 0 && std::fabs(v) < this->cfg_.max_speed * 0.95f) {
+        float v_model = std::fmin(this->cfg_.accel * t, this->cfg_.max_speed);
+        if (v_model > std::fabs(v)) {
+          v = this->drive_dir_ * v_model;
+          float lo = band_low(this->shown_), hi = band_high(this->shown_);
+          float from = started ? this->pos_at_change_ : this->shown_;
+          float dt = started ? (now - this->change_ms_) / 1000.0f : 0.0f;
+          float moved = started ? v_model * dt : 0.5f * this->cfg_.accel * t * t;
+          float model_est = clampf(from + this->drive_dir_ * moved, lo, hi);
+          est = this->drive_dir_ > 0 ? std::fmax(est, model_est) : std::fmin(est, model_est);
+        }
       }
       float coast = this->predicted_coast(this->drive_dir_, v, this->speed_at_ramp_(now, v));
       float final_pos = est + this->drive_dir_ * coast;

@@ -36,7 +36,7 @@ CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_LOCTEK_DESK_ID): cv.use_id(LoctekDesk),
         cv.Optional(CONF_HEIGHT): _height_schema(icon=ICON_ARROW_EXPAND_VERTICAL),
-        # Motor running time in the last 20 minutes (duty cycle).
+        # Motor heat: stored running time against the duty-cycle budget.
         cv.Optional(CONF_MOTOR_TIME): sensor.sensor_schema(
             unit_of_measurement=UNIT_SECOND,
             accuracy_decimals=0,

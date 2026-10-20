@@ -63,7 +63,8 @@ struct Config {
   // Short moves and corrections are timed presses: from standstill a press of
   // T seconds moves the desk about gain * (T - delay)^2 cm, soft start and
   // coast included. Learned per direction; measured ~11 up and ~17 down.
-  float short_move{2.0f};  // moves shorter than this (cm) are timed presses
+  float short_move{2.0f};         // moves shorter than this (cm) are timed presses
+  float short_move_coarse{4.0f};  // the same from 100 cm, where the whole-cm display can't steer
   float correction_delay_s{0.15f};
   float initial_gain_up{11.0f};
   float initial_gain_down{16.0f};
@@ -86,6 +87,15 @@ struct Config {
   float guard_speed{4.5f};         // the last cm to the upper limit this fast: the box isn't slowing for it
                                    // (it took 359 ms, ~2.8 cm/s, on the real desk; full speed is ~7.4)
   float suspect_guard_band{10.0f};  // limits suspect: stop upward motion this far below the limit
+  float suspect_margin{1.5f};       // limits suspect: our own moves stop this far below max_height
+  // Creeping (for setting the box's limits): short presses, stopping as soon as
+  // the display reaches the target, so it overshoots by one step at most. The
+  // press starts short and grows only while the desk barely moves (very short
+  // presses are hard to predict; near the mechanical ends that matters).
+  uint32_t creep_press_ms{150};
+  uint32_t creep_press_max_ms{350};
+  uint32_t creep_press_max_coarse_ms{300};  // from 100 cm, where a step is invisible until a whole cm
+  uint8_t max_creep_steps{80};
 };
 
 class MotionController {
@@ -114,6 +124,9 @@ class MotionController {
   bool limits_suspect() const { return this->limits_suspect_; }
 
   void go_to(uint32_t now, float target);
+  // Small steps towards the target until the display reaches it; never past it
+  // by more than one step, and never the other way.
+  void creep_to(uint32_t now, float target);
   void stop(uint32_t now);
   // Call often (every loop). Returns the key to hold: +1 up, -1 down, 0 none.
   int8_t update(uint32_t now);
@@ -140,6 +153,9 @@ class MotionController {
   float unit_coast_(float speed, float speed_at_ramp) const;
   float speed_at_ramp_(uint32_t now, float speed) const;
   int8_t begin_drive_(uint32_t now);
+  void start_command_(uint32_t now);
+  void start_timed_(uint32_t now, float distance);
+  void start_press_(uint32_t now, uint32_t ms);
   void release_(uint32_t now, Outcome outcome);
   void start_tap_(uint32_t now, int8_t dir, Outcome outcome);
   void finish_(Outcome outcome);
@@ -173,6 +189,8 @@ class MotionController {
   float target_{0};
   uint8_t presses_{0};  // key presses for the current target (the first plus corrections)
   float last_error_{0};
+  bool creep_{false};
+  uint32_t creep_ms_{150};
   int8_t drive_dir_{0};
   uint32_t drive_start_ms_{0};
   uint32_t phase_since_ms_{0};

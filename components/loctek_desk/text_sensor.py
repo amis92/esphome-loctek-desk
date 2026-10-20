@@ -20,7 +20,7 @@ CONFIG_SCHEMA = cv.Schema(
         # idle, moving_up, moving_down, to_target, keys, limits_suspect, error
         cv.Optional(CONF_STATUS): text_sensor.text_sensor_schema(icon="mdi:desk"),
         # How the last move ended: reached, near, stopped, limit, stalled,
-        # no_height, timeout, guard, duty_cycle
+        # no_height, timeout, guard, collision, duty_cycle, box_error
         cv.Optional(CONF_RESULT): text_sensor.text_sensor_schema(
             icon="mdi:flag-checkered", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
         ),

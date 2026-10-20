@@ -497,11 +497,60 @@ static void test_guard_when_limits_suspect() {
   Outcome o = s.run_until_idle(20000);
   CHECK(o == Outcome::GUARD);
   CHECK(s.max_pos < 107.5);
-  // Our own commands still reach the configured limit.
-  s.mc.go_to(s.now, 114.0f);
+  // Our own moves keep a margin below the configured limit while the box's
+  // limits are suspect: a wrong prediction must not reach the shelf.
+  s.mc.go_to(s.now, 115.0f);
   o = s.run_until_idle();
+  CHECK(s.mc.target() == 113.5f);
+  CHECK(o == Outcome::REACHED || o == Outcome::NEAR);
+  CHECK(s.max_pos <= 114.6);
+}
+
+static void test_creep_to_top_without_box_limit() {
+  // Setting the box's upper limit: creep to exactly the display reading 115.
+  Sim s(108.0);
+  s.plant.hi = 125.0;
+  s.mc.set_limits_suspect(true);
+  s.mc.go_to(s.now, 112.0f);
+  s.run_until_idle();
+  s.mc.creep_to(s.now, 115.0f);
+  Outcome o = s.run_until_idle(120000);
+  if (trace)
+    std::printf("  -> pos %.2f max %.2f presses %d\n", s.plant.pos, s.max_pos, s.presses);
   CHECK(o == Outcome::REACHED);
-  CHECK(s.plant.shown() == 114.0);
+  CHECK(s.plant.shown() == 115.0);
+  CHECK(s.max_pos <= 115.3);
+  CHECK(!s.direct_reversal);
+}
+
+static void test_short_move_near_top() {
+  // The 2026-10-20 failure: 113 -> 115 with no box limit overshot to 116.
+  Sim s(112.8);
+  s.plant.hi = 125.0;
+  s.mc.go_to(s.now, 115.0f);
+  Outcome o = s.run_until_idle();
+  if (trace)
+    std::printf("  -> pos %.2f max %.2f presses %d\n", s.plant.pos, s.max_pos, s.presses);
+  CHECK(o == Outcome::REACHED || o == Outcome::NEAR);
+  CHECK(s.max_pos <= 115.5);
+}
+
+static void test_creep_down_to_bottom() {
+  // Setting the lower limit with the box's limits cleared; the frame's
+  // mechanical end is just below (the 2026-10-20 E01: a step hit it).
+  Sim s(70.8);
+  s.plant.lo = 69.5;
+  s.mc.creep_to(s.now, 70.0f);
+  Outcome o = s.run_until_idle(120000);
+  if (trace)
+    std::printf("  -> pos %.2f min %.2f presses %d\n", s.plant.pos, s.min_pos, s.presses);
+  CHECK(o == Outcome::REACHED);
+  CHECK(s.plant.shown() <= 70.0);
+  CHECK(s.min_pos >= 69.75);
+  // Creeping up again from below goes the other way only.
+  s.mc.creep_to(s.now, 70.0f);
+  o = s.run_until_idle(20000);
+  CHECK(o == Outcome::REACHED);
 }
 
 static void test_stop_cancels_preset() {
@@ -589,7 +638,10 @@ int main(int argc, char **argv) {
       {"guard", test_guard_stops_runaway_preset},     {"preset_goto", test_go_to_during_preset},
       {"short", test_short_move},          {"down", test_down_to_target},
       {"limit", test_guard_leaves_box_limit_alone},
-      {"correct", test_correction_does_not_ping_pong}};
+      {"correct", test_correction_does_not_ping_pong},
+      {"creep", test_creep_to_top_without_box_limit},
+      {"neartop", test_short_move_near_top},
+      {"creepdown", test_creep_down_to_bottom}};
   if (argc > 1) {
     trace = true;
     named[argv[1]]();
@@ -615,6 +667,9 @@ int main(int argc, char **argv) {
   test_guard_stops_runaway_preset();
   test_guard_leaves_box_limit_alone();
   test_guard_when_limits_suspect();
+  test_creep_to_top_without_box_limit();
+  test_short_move_near_top();
+  test_creep_down_to_bottom();
   test_stop_cancels_preset();
   test_go_to_during_preset();
   test_go_to_during_preset_same_way();

@@ -18,7 +18,11 @@
 #ifdef USE_BINARY_SENSOR
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #endif
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
 
+#include "heat.h"
 #include "motion.h"
 #include "protocol.h"
 
@@ -71,7 +75,11 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   void set_log_frames(bool on) { this->log_frames_ = on; }
   void set_min_height(float cm) { this->motion_cfg_.min_height = cm; }
   void set_max_height(float cm) { this->motion_cfg_.max_height = cm; }
-  void set_duty_limit(uint32_t seconds) { this->duty_limit_s_ = seconds; }
+  void set_duty_limit(uint32_t seconds) { this->heat_.configure(seconds, 2.0f / 18.0f); }
+#ifdef USE_TIME
+  // Wall clock, so cooling while the ESP was off counts towards the duty cycle.
+  void set_clock(time::RealTimeClock *clock) { this->clock_ = clock; }
+#endif
   void set_preset_tap_ms(uint32_t ms) { this->preset_tap_ms_ = ms; }
 
   // Entities.
@@ -95,6 +103,8 @@ class LoctekDesk : public Component, public uart::UARTDevice {
 
   // Commands.
   void go_to(float cm);
+  // Small steps until the display reaches `cm` (used to set the box's limits).
+  void creep_to(float cm);
   void move_up() { this->go_to(this->motion_cfg_.max_height); }
   void move_down() { this->go_to(this->motion_cfg_.min_height); }
   void stop();
@@ -152,8 +162,12 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   void service_motion_(uint32_t now);
   void on_outcome_(motion::Outcome outcome, uint32_t now);
   void track_duty_(uint32_t now);
-  uint32_t duty_seconds_() const;
-  bool duty_exceeded_() const { return this->duty_limit_s_ > 0 && this->duty_seconds_() >= this->duty_limit_s_; }
+  bool duty_exceeded_() const { return this->heat_.exceeded(); }
+  // Whether a move to `cm` fits the duty-cycle budget; logs why not.
+  bool duty_allows_(float cm, const char *what);
+  void save_heat_(uint32_t now);
+  bool refuse_on_error_(const char *what);
+  uint32_t epoch_now_() const;
   void publish_state_(uint32_t now);
   void notify_state_();
   void save_state_();
@@ -222,12 +236,21 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   uint8_t last_display_raw_[3]{0xFF, 0xFF, 0xFF};
   bool display_error_{false};
 
-  // Duty cycle: seconds of movement per minute, for the last 20 minutes.
-  uint32_t duty_limit_s_{110};
-  uint16_t duty_ms_[20]{};
-  uint32_t duty_minute_{0};
-  uint32_t duty_last_ms_{0};
+  // Duty cycle: motor heat, saved with a wall-clock time.
+  MotorHeat heat_;
+  struct HeatSaved {
+    float level;
+    uint32_t epoch;  // 0: no wall clock at the time
+  } __attribute__((packed));
+  ESPPreferenceObject heat_pref_;
+  float heat_saved_level_{0};
+  uint32_t heat_saved_ms_{0};
+  uint32_t heat_restore_epoch_{0};  // waiting for the clock to credit the cooling
+  bool was_moving_{false};
   uint32_t last_duty_publish_ms_{0};
+#ifdef USE_TIME
+  time::RealTimeClock *clock_{nullptr};
+#endif
 
   // Persistence.
   struct SavedState {
