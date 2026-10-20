@@ -1,0 +1,23 @@
+name: test
+on:
+  push:
+  pull_request:
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/run.sh
+  esphome-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install esphome==2026.9.1
+      - name: Validate the example against this checkout
+        run: |
+          sed 's#source: github://amis92/esphome-loctek-desk@v1.0.0#source: {type: local, path: ../components}#' examples/desk.yaml > examples/ci.yaml
+          printf 'api_key: "%s"\nota_password: x\nwifi_ssid: x\nwifi_password: xxxxxxxx\n' "$(head -c32 /dev/urandom | base64)" > examples/secrets.yaml
+          esphome config examples/ci.yaml > /dev/null

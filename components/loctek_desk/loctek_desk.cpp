@@ -190,6 +190,9 @@ void LoctekDesk::handle_frame_(const proto::FrameParser &p) {
       if (p.payload_size() >= 3)
         this->handle_display_(p.payload(), now);
       break;
+    case proto::TYPE_BEEP:
+      this->beeps_++;
+      break;
     default:
       break;
   }
@@ -511,9 +514,16 @@ void LoctekDesk::run_action(DeskAction action) {
         return;
       }
       uint16_t keys = proto::KEY_M | (upper ? proto::KEY_P2 : proto::KEY_P1);
+      uint32_t beeps = this->beeps_;
       this->start_script_(upper ? "set upper limit" : "set lower limit", {{keys, LIMIT_HOLD_MS, 500}},
-                          [this, upper, h]() {
-                            ESP_LOGI(TAG, "%s limit set at %.1f cm", upper ? "Upper" : "Lower", h);
+                          [this, upper, h, beeps]() {
+                            // The box beeps when it stores a limit.
+                            if (this->beeps_ == beeps) {
+                              ESP_LOGW(TAG, "No beep: the box did not confirm the %s limit at %.1f cm",
+                                       upper ? "upper" : "lower", h);
+                              return;
+                            }
+                            ESP_LOGI(TAG, "%s limit set at %.1f cm (the box beeped)", upper ? "Upper" : "Lower", h);
                             if (upper)
                               this->upper_limit_missing_ = false;
                             else
@@ -533,8 +543,11 @@ void LoctekDesk::run_action(DeskAction action) {
         ESP_LOGW(TAG, "Not clearing the limits while the desk moves");
         return;
       }
-      this->start_script_("clear limits", {{proto::KEY_M | proto::KEY_DOWN, LIMIT_HOLD_MS, 500}}, [this]() {
-        ESP_LOGW(TAG, "Box limits cleared; guarding until both are set again");
+      uint32_t beeps = this->beeps_;
+      this->start_script_("clear limits", {{proto::KEY_M | proto::KEY_DOWN, LIMIT_HOLD_MS, 500}}, [this, beeps]() {
+        // Whether or not it beeped, treat the limits as gone: the safe side.
+        ESP_LOGW(TAG, "Box limits cleared%s; guarding until both are set again",
+                 this->beeps_ == beeps ? " (no beep, so maybe not)" : "");
         this->upper_limit_missing_ = true;
         this->lower_limit_missing_ = true;
         this->motion_.set_limits_suspect(true);

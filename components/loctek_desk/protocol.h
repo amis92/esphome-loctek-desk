@@ -23,6 +23,7 @@ static constexpr size_t MAX_FRAME = 24;
 static constexpr uint8_t TYPE_POLL = 0x11;     // key-state poll / heartbeat
 static constexpr uint8_t TYPE_DISPLAY = 0x12;  // three 7-segment bytes
 static constexpr uint8_t TYPE_SLEEP = 0x13;    // sent around display sleep
+static constexpr uint8_t TYPE_BEEP = 0x14;     // the handset beeps (e.g. a setting was stored)
 static constexpr uint8_t TYPE_KEEPALIVE = 0x15;
 // Frame type sent by a handset.
 static constexpr uint8_t TYPE_KEYS = 0x02;

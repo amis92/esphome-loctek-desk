@@ -235,6 +235,7 @@ class LoctekDesk : public Component, public uart::UARTDevice {
   std::string display_text_;
   uint8_t last_display_raw_[3]{0xFF, 0xFF, 0xFF};
   bool display_error_{false};
+  uint32_t beeps_{0};  // beep frames (0x14) seen
 
   // Duty cycle: motor heat, saved with a wall-clock time.
   MotorHeat heat_;
