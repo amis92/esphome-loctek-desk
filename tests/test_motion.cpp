@@ -39,11 +39,13 @@ struct Plant {
   double pos{80};
   double v{0};
   double vmax{7.4};
-  double accel{7.5};
-  double jerk_time{0.3};  // the ramp-up starts gently
-  double decel{20};
+  double accel{8.0};
+  double jerk_time{0.1};  // the ramp-up starts gently
+  double ramp_down{0.3};  // after the reaction time it ramps down over this long
+  double ramp_decel{0};   // set at each release: speed / ramp_down
+  double preset_decel{20};  // how the box itself slows down at the end of a preset run
   double reaction{0.12};
-  double press_delay{0.15};
+  double press_delay{0.2};
   double lo{70.0}, hi{115.0};  // the control box's own limits
   double limit_decel{11};      // it brakes over the last ~2.5 cm before a limit (measured: the steps
                                // 112-113-114-115 took 105, 184 and 359 ms)
@@ -79,14 +81,13 @@ struct Plant {
       ignore_key = true;
     }
     if (ignore_key) {
-      if (key == 0) {
+      // The cancel stop runs to the end whatever the keys do.
+      double dv = 50 * dt;
+      v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
+      pos += v * dt;
+      if (key == 0 && v == 0)
         ignore_key = false;
-      } else {
-        double dv = 50 * dt;
-        v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
-        pos += v * dt;
-        return;
-      }
+      return;
     }
     if (blocked) {
       v = 0;
@@ -120,10 +121,10 @@ struct Plant {
     } else if (preset) {
       int8_t dir = preset_target > pos ? 1 : -1;
       double remaining = std::fabs(preset_target - pos);
-      double stop_dist = v * v / (2 * decel) + std::fabs(v) * dt;
+      double stop_dist = v * v / (2 * preset_decel) + std::fabs(v) * dt;
       bool heading_there = v == 0 || (v > 0) == (dir > 0);
       if (!heading_there || remaining <= stop_dist) {
-        double dv = decel * dt;
+        double dv = preset_decel * dt;
         v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
         if (v == 0)
           preset = false;
@@ -135,8 +136,10 @@ struct Plant {
     } else {
       pressed_for = 0;
       released_for += dt;
+      if (released_for <= dt)
+        ramp_decel = std::fabs(v) / ramp_down;
       if (v != 0 && released_for > reaction) {
-        double dv = decel * dt;
+        double dv = std::max(ramp_decel, 1.0) * dt;
         v = std::fabs(v) <= dv ? 0 : v - (v > 0 ? dv : -dv);
       }
     }
@@ -401,9 +404,23 @@ static void test_collision_releases() {
   CHECK(d.presses == 1);
 }
 
+static void test_correction_does_not_ping_pong() {
+  Sim s(75.0);
+  s.plant.ramp_down = 0.55;  // coasts ~1 cm further than the model expects
+  s.mc.go_to(s.now, 88.0f);
+  Outcome o = s.run_until_idle();
+  if (trace)
+    std::printf("  -> pos %.2f presses %d gains %.1f %.1f\n", s.plant.pos, s.presses, s.mc.correction_gain_up(),
+                s.mc.correction_gain_down());
+  CHECK(o == Outcome::REACHED || o == Outcome::NEAR);
+  CHECK(s.presses <= 3);
+  CHECK(!s.direct_reversal);
+  CHECK_NEAR(s.plant.pos, 88.0, 0.45);
+}
+
 static void test_learns_coast() {
   Sim s(75.0);
-  s.plant.decel = 9.0;  // coasts much further than the starting model assumes
+  s.plant.ramp_down = 0.75;  // coasts much further than the starting model assumes
   float targets[] = {95.0f, 76.0f, 94.0f, 77.0f, 93.0f, 78.0f, 92.0f, 79.0f};
   for (float t : targets) {
     s.mc.go_to(s.now, t);
@@ -571,7 +588,8 @@ int main(int argc, char **argv) {
       {"unknown", test_unknown_height_wakes_display}, {"learn", test_learns_coast},
       {"guard", test_guard_stops_runaway_preset},     {"preset_goto", test_go_to_during_preset},
       {"short", test_short_move},          {"down", test_down_to_target},
-      {"limit", test_guard_leaves_box_limit_alone}};
+      {"limit", test_guard_leaves_box_limit_alone},
+      {"correct", test_correction_does_not_ping_pong}};
   if (argc > 1) {
     trace = true;
     named[argv[1]]();
@@ -591,6 +609,7 @@ int main(int argc, char **argv) {
   test_stall();
   test_box_limit_below_target();
   test_collision_releases();
+  test_correction_does_not_ping_pong();
   test_learns_coast();
   test_external_motion_is_seen();
   test_guard_stops_runaway_preset();

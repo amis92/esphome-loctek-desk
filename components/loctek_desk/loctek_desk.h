@@ -244,6 +244,9 @@ class LoctekDesk : public Component, public uart::UARTDevice {
     // After the box's limits were cleared: which ones are still missing.
     bool upper_limit_missing;
     bool lower_limit_missing;
+    // Version 2.
+    float gain_up;
+    float gain_down;
   } __attribute__((packed));
   bool upper_limit_missing_{false};
   bool lower_limit_missing_{false};

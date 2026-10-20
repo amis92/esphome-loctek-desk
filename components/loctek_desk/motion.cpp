@@ -50,11 +50,18 @@ void MotionController::set_config(const Config &config) {
   this->cfg_ = config;
   this->scale_[0] = config.initial_scale_up;
   this->scale_[1] = config.initial_scale_down;
+  this->gain_[0] = config.initial_gain_up;
+  this->gain_[1] = config.initial_gain_down;
 }
 
 void MotionController::set_scales(float up, float down) {
   this->scale_[0] = clampf(up, 0.3f, 2.5f);
   this->scale_[1] = clampf(down, 0.3f, 2.5f);
+}
+
+void MotionController::set_correction_gains(float up, float down) {
+  this->gain_[0] = clampf(up, 2.0f, 60.0f);
+  this->gain_[1] = clampf(down, 2.0f, 60.0f);
 }
 
 bool MotionController::take_learned() {
@@ -103,20 +110,30 @@ void MotionController::height_sample(uint32_t now, float shown) {
   // The display just stepped, so the desk is near the edge of the new band.
   float pos = dir > 0 ? band_low(shown) : band_high(shown);
 
-  // Speed from the change events of the last quarter second (or the one before).
-  float speed = 0;
+  // Speed: a least-squares line through the change events of the last 0.4 s
+  // (the display steps are coarse, so one interval alone is noisy).
+  float speed = dir * 0.5f;  // just started
   bool have_prev = this->hist_len_ > 0 && now - this->hist_ms_[this->hist_len_ - 1] < 1500;
   if (have_prev) {
     int j = this->hist_len_ - 1;
-    while (j > 0 && now - this->hist_ms_[j - 1] <= 250)
+    while (j > 0 && now - this->hist_ms_[j - 1] <= 400)
       j--;
-    uint32_t dt = now - this->hist_ms_[j];
-    if (dt > 0)
-      speed = (pos - this->hist_pos_[j]) * 1000.0f / dt;
+    // Points j..hist_len_-1 plus the current one.
+    int n = this->hist_len_ - j + 1;
+    float st = 0, sp = 0, stt = 0, stp = 0;
+    for (int k = 0; k < n; k++) {
+      float t = k < n - 1 ? -static_cast<float>(now - this->hist_ms_[j + k]) / 1000.0f : 0.0f;
+      float p = k < n - 1 ? this->hist_pos_[j + k] : pos;
+      st += t;
+      sp += p;
+      stt += t * t;
+      stp += t * p;
+    }
+    float den = n * stt - st * st;
+    if (den > 1e-6f)
+      speed = (n * stp - st * sp) / den;
     if (sign_of(speed) != dir)
       speed = dir * 0.5f;
-  } else {
-    speed = dir * 0.5f;  // just started
   }
 
   if (this->hist_len_ == HISTORY) {
@@ -183,11 +200,11 @@ int8_t MotionController::direction(uint32_t now) const {
 }
 
 // Coast distance before learning: the box keeps going for the reaction time
-// (still speeding up if it was), then ramps down.
+// (still speeding up if it was), then ramps down over a roughly fixed time.
 float MotionController::unit_coast_(float speed, float speed_at_ramp) const {
   float v = std::fabs(speed);
   float w = std::fmax(v, std::fabs(speed_at_ramp));
-  return this->cfg_.reaction_s * (v + w) / 2.0f + w * w / (2.0f * this->cfg_.decel);
+  return this->cfg_.reaction_s * (v + w) / 2.0f + w * this->cfg_.ramp_down_s / 2.0f;
 }
 
 float MotionController::predicted_coast(int8_t dir, float speed, float speed_at_ramp) const {
@@ -271,7 +288,9 @@ void MotionController::start_tap_(uint32_t now, int8_t dir, Outcome outcome) {
 
 void MotionController::release_(uint32_t now, Outcome outcome) {
   float v = std::fabs(this->speed(now));
-  this->release_learnable_ = outcome == Outcome::NONE && v >= 2.5f;
+  this->release_timed_ = this->timed_ && outcome == Outcome::NONE;
+  this->timed_ = false;
+  this->release_learnable_ = outcome == Outcome::NONE && v >= 2.5f && !this->release_timed_;
   this->release_dir_ = this->drive_dir_;
   this->release_pos_ = this->estimate(now);
   this->release_unit_ = this->unit_coast_(v, this->speed_at_ramp_(now, v));
@@ -325,8 +344,19 @@ int8_t MotionController::begin_drive_(uint32_t now) {
     }
   }
   this->last_error_ = error;
-  this->presses_++;
   this->drive_dir_ = this->target_ > this->shown_ ? 1 : -1;
+  // From standstill the display lags too much to steer a short move, so short
+  // moves and corrections are presses timed from the learned short-press curve.
+  this->timed_ = this->presses_ > 0 || error < this->cfg_.short_move;
+  if (this->timed_) {
+    float gain = this->gain_[this->drive_dir_ > 0 ? 0 : 1];
+    float t = this->cfg_.correction_delay_s + std::sqrt(error / gain);
+    uint32_t ms = clampf(t * 1000.0f, this->cfg_.min_press_ms, this->cfg_.max_correction_ms);
+    this->timed_until_ms_ = now + ms;
+    this->timed_s_ = ms / 1000.0f;
+    this->timed_from_ = this->shown_;
+  }
+  this->presses_++;
   this->drive_start_ms_ = now;
   this->phase_ = Phase::DRIVE;
   this->phase_since_ms_ = now;
@@ -334,6 +364,22 @@ int8_t MotionController::begin_drive_(uint32_t now) {
 }
 
 void MotionController::learn_() {
+  if (this->release_timed_) {
+    this->release_timed_ = false;
+    // How far did the timed press move the desk?
+    float moved = std::fabs(this->shown_ - this->timed_from_);
+    float eff = this->timed_s_ - this->cfg_.correction_delay_s;
+    bool near_end = this->shown_ <= this->cfg_.min_height + 0.5f || this->shown_ >= this->cfg_.max_height - 0.5f;
+    if (eff > 0.03f && moved >= 0.1f && !near_end && !coarse(this->shown_)) {
+      int i = this->release_dir_ > 0 ? 0 : 1;
+      float g = clampf(0.5f * this->gain_[i] + 0.5f * moved / (eff * eff), 2.0f, 60.0f);
+      if (std::fabs(g - this->gain_[i]) > 0.05f) {
+        this->gain_[i] = g;
+        this->learned_ = true;
+      }
+    }
+    return;
+  }
   if (!this->release_learnable_)
     return;
   this->release_learnable_ = false;
@@ -458,14 +504,15 @@ int8_t MotionController::update(uint32_t now) {
         this->release_(now, Outcome::COLLISION);
         return 0;
       }
-      float coast;
-      if (this->presses_ > 1) {
-        // Corrections are short and slow: go by the measured speed only, and
-        // creep up on the target so they don't overshoot back and forth.
-        coast = this->predicted_coast(this->drive_dir_, v, v) * this->cfg_.creep_factor;
-      } else {
-        coast = this->predicted_coast(this->drive_dir_, v, this->speed_at_ramp_(now, v));
+      if (this->timed_) {
+        bool past = this->drive_dir_ > 0 ? est >= this->target_ : est <= this->target_;
+        if (past || static_cast<int32_t>(now - this->timed_until_ms_) >= 0) {
+          this->release_(now, Outcome::NONE);
+          return 0;
+        }
+        return this->drive_dir_;
       }
+      float coast = this->predicted_coast(this->drive_dir_, v, this->speed_at_ramp_(now, v));
       float final_pos = est + this->drive_dir_ * coast;
       bool arrive = this->drive_dir_ > 0 ? final_pos >= this->target_ : final_pos <= this->target_;
       if (arrive && since_start >= this->cfg_.min_press_ms) {

@@ -16,7 +16,7 @@ static constexpr uint8_t DIR_TX = 1;
 static constexpr uint8_t DIR_SENSE = 2;
 static const char *const DIR_NAMES[] = {"RX", "TX", "SENSE"};
 
-static constexpr uint8_t STATE_VERSION = 1;
+static constexpr uint8_t STATE_VERSION = 3;
 // How long the box may stay silent before it counts as asleep.
 static constexpr uint32_t POLL_TIMEOUT_MS = 300;
 // How long to wait for the box to wake after raising PIN 20.
@@ -51,10 +51,25 @@ void LoctekDesk::setup() {
   }
   this->motion_.set_config(this->motion_cfg_);
 
-  this->pref_ = global_preferences->make_preference<SavedState>(fnv1_hash("loctek_desk_state"));
+  this->pref_ = global_preferences->make_preference<SavedState>(fnv1_hash("loctek_desk_state_v3"));
   SavedState s{};
-  if (this->pref_.load(&s) && s.version == STATE_VERSION) {
+  bool loaded = this->pref_.load(&s) && s.version == STATE_VERSION;
+  if (!loaded) {
+    // Version 2 had the same layout but learned its coast factors and gains
+    // against an older model: keep everything else, learn those again.
+    auto old_pref = global_preferences->make_preference<SavedState>(fnv1_hash("loctek_desk_state_v2"));
+    if (old_pref.load(&s) && s.version == 2) {
+      s.version = STATE_VERSION;
+      s.scale_up = s.scale_down = 0;
+      s.gain_up = s.gain_down = 0;
+      loaded = true;
+      ESP_LOGI(TAG, "Migrated saved state from version 2");
+    }
+  }
+  if (loaded) {
     this->saved_ = s;
+    if (s.gain_up > 1.0f && s.gain_up < 100.0f && s.gain_down > 1.0f && s.gain_down < 100.0f)
+      this->motion_.set_correction_gains(s.gain_up, s.gain_down);
     if (s.height >= this->motion_cfg_.min_height - 5 && s.height <= this->motion_cfg_.max_height + 5)
       this->motion_.restore_height(s.height);
     if (s.scale_up > 0.2f && s.scale_up < 3.0f && s.scale_down > 0.2f && s.scale_down < 3.0f)
@@ -613,7 +628,8 @@ void LoctekDesk::service_motion_(uint32_t now) {
   if (outcome != motion::Outcome::NONE)
     this->on_outcome_(outcome, now);
   if (this->motion_.take_learned()) {
-    ESP_LOGD(TAG, "Coast factors now up %.2f, down %.2f", this->motion_.scale_up(), this->motion_.scale_down());
+    ESP_LOGD(TAG, "Learned: coast up %.2f, down %.2f; correction gain up %.1f, down %.1f", this->motion_.scale_up(),
+             this->motion_.scale_down(), this->motion_.correction_gain_up(), this->motion_.correction_gain_down());
 #ifdef USE_SENSOR
     if (this->coast_up_sensor_ != nullptr)
       this->coast_up_sensor_->publish_state(this->motion_.scale_up());
@@ -664,6 +680,8 @@ void LoctekDesk::service_motion_(uint32_t now) {
 
 void LoctekDesk::on_outcome_(motion::Outcome outcome, uint32_t now) {
   const char *name = motion::outcome_name(outcome);
+  // We stepped in (stop, guard, a new target), so a preset run didn't finish on its own.
+  this->pending_preset_ = -1;
   switch (outcome) {
     case motion::Outcome::REACHED:
     case motion::Outcome::NEAR:
@@ -818,6 +836,8 @@ void LoctekDesk::save_state_() {
     s.preset_heights[i] = this->preset_heights_[i];
   s.upper_limit_missing = this->upper_limit_missing_;
   s.lower_limit_missing = this->lower_limit_missing_;
+  s.gain_up = this->motion_.correction_gain_up();
+  s.gain_down = this->motion_.correction_gain_down();
   if (std::memcmp(&s, &this->saved_, sizeof(s)) == 0)
     return;
   this->saved_ = s;

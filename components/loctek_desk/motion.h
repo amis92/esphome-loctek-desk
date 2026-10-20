@@ -52,14 +52,24 @@ struct Config {
   float coarse_tolerance{0.5f};   // allowed final error from 100 cm (display shows whole cm)
   float correct_fine{0.6f};       // a correction press only for errors at least this big
   float correct_coarse{0.9f};     // the same from 100 cm: the display is a whole cm off
-  float reaction_s{0.2f};         // the box keeps its speed this long after a release
-  float decel{18.0f};             // cm/s^2 while the box ramps down
+  // After a release the box keeps its speed for reaction_s, then ramps down
+  // over a roughly fixed time, so the coast grows about linearly with speed
+  // (measured: ~2.4 cm from 7.4 cm/s, ~1.3 cm from 3.3 cm/s).
+  float reaction_s{0.2f};
+  float ramp_down_s{0.3f};
   float max_speed{7.5f};          // cm/s at full speed
   float accel{6.5f};              // cm/s^2 while the box ramps up
   float start_delay_s{0.2f};      // from pressing a key until the desk moves
-  float creep_factor{1.6f};       // correction presses stop early by this much more
-  float initial_scale_up{0.8f};   // learned coast factor, starting value
-  float initial_scale_down{0.85f};
+  // Short moves and corrections are timed presses: from standstill a press of
+  // T seconds moves the desk about gain * (T - delay)^2 cm, soft start and
+  // coast included. Learned per direction; measured ~11 up and ~17 down.
+  float short_move{2.0f};  // moves shorter than this (cm) are timed presses
+  float correction_delay_s{0.15f};
+  float initial_gain_up{11.0f};
+  float initial_gain_down{16.0f};
+  uint32_t max_correction_ms{900};
+  float initial_scale_up{0.93f};   // learned coast factor, starting value
+  float initial_scale_down{1.0f};
   uint32_t max_drive_ms{30000};
   uint32_t start_timeout_ms{2000};  // first height change after pressing a key
   uint32_t stall_ms{1200};          // no height change while a key is held
@@ -83,10 +93,14 @@ class MotionController {
   void set_config(const Config &config);
   const Config &config() const { return this->cfg_; }
 
-  // Learned coast factors (index 0 up, 1 down), to persist across reboots.
+  // Learned coast factors and correction gains (index 0 up, 1 down), to
+  // persist across reboots.
   void set_scales(float up, float down);
   float scale_up() const { return this->scale_[0]; }
   float scale_down() const { return this->scale_[1]; }
+  void set_correction_gains(float up, float down);
+  float correction_gain_up() const { return this->gain_[0]; }
+  float correction_gain_down() const { return this->gain_[1]; }
   bool take_learned();
 
   // A height the box displayed. Call for every display frame, changed or not.
@@ -135,6 +149,7 @@ class MotionController {
 
   Config cfg_{};
   float scale_[2]{0.8f, 0.85f};
+  float gain_[2]{10.0f, 10.0f};
   bool learned_{false};
 
   // Height tracking.
@@ -170,8 +185,15 @@ class MotionController {
   int8_t external_dir_{0};
   bool limits_suspect_{false};
 
+  // A timed correction press in progress.
+  bool timed_{false};
+  uint32_t timed_until_ms_{0};
+  float timed_s_{0};
+  float timed_from_{0};
+
   // The last release, for learning.
   bool release_learnable_{false};
+  bool release_timed_{false};
   int8_t release_dir_{0};
   float release_pos_{0};
   float release_unit_{0};  // unit_coast_() at the release
