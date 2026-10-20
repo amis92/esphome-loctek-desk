@@ -39,6 +39,7 @@ enum class Outcome : uint8_t {
   NO_HEIGHT,  // no height readings from the box
   TIMEOUT,    // took too long
   GUARD,      // stopped motion that went beyond the configured limits
+  COLLISION,  // the box backed off while we drove (its anti-collision tripped)
 };
 
 const char *phase_name(Phase p);
@@ -144,6 +145,7 @@ class MotionController {
   float pos_at_change_{0};
   float speed_{0};
   float last_step_speed_{0};
+  int8_t last_step_dir_{0};
   static constexpr int HISTORY = 8;
   uint32_t hist_ms_[HISTORY]{};
   float hist_pos_[HISTORY]{};

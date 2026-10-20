@@ -29,6 +29,7 @@ const char *outcome_name(Outcome o) {
     case Outcome::NO_HEIGHT: return "no_height";
     case Outcome::TIMEOUT: return "timeout";
     case Outcome::GUARD: return "guard";
+    case Outcome::COLLISION: return "collision";
   }
   return "?";
 }
@@ -142,6 +143,7 @@ void MotionController::height_sample(uint32_t now, float shown) {
   this->pos_at_change_ = pos;
   this->change_ms_ = now;
   this->speed_ = speed;
+  this->last_step_dir_ = dir;
 }
 
 uint32_t MotionController::settle_time_() const {
@@ -286,7 +288,8 @@ void MotionController::finish_(Outcome outcome) {
 }
 
 bool MotionController::within_tolerance_(float shown, float target) const {
-  float tol = coarse(shown) || coarse(target) ? this->cfg_.coarse_tolerance : this->cfg_.fine_tolerance;
+  // Whole-cm leeway only when the display itself shows whole cm.
+  float tol = coarse(shown) ? this->cfg_.coarse_tolerance : this->cfg_.fine_tolerance;
   return std::fabs(shown - target) <= tol + 0.001f;
 }
 
@@ -446,6 +449,13 @@ int8_t MotionController::update(uint32_t now) {
       }
       float est = this->estimate(now);
       float v = this->speed(now);
+      // Moving against the held key: the box hit something and is backing off.
+      // Let go at once so it isn't pushed into the obstacle again. While a key
+      // is held the display never steps backwards otherwise.
+      if (started && this->last_step_dir_ == -this->drive_dir_) {
+        this->release_(now, Outcome::COLLISION);
+        return 0;
+      }
       float coast;
       if (this->presses_ > 1) {
         // Corrections are short and slow: go by the measured speed only, and

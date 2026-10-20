@@ -49,6 +49,12 @@ struct Plant {
                                // 112-113-114-115 took 105, 184 and 359 ms)
   double limit_v{1e9};
   bool blocked{false};
+  // Anti-collision: hitting something stops the desk and backs it off ~1 cm,
+  // and the box ignores the key until it is released.
+  double obstacle_up{1e9}, obstacle_down{-1e9};
+  bool collided{false};
+  double backoff_left{0};
+  int8_t backoff_dir{0};
   int8_t key{0};      // from the ESP
   int8_t handset{0};  // someone holding a handset key
   double pressed_for{0};
@@ -69,6 +75,20 @@ struct Plant {
       preset = false;  // any key cancels a preset run
     if (blocked) {
       v = 0;
+      return;
+    }
+    if (!collided && ((v > 0 && pos >= obstacle_up) || (v < 0 && pos <= obstacle_down))) {
+      collided = true;
+      backoff_dir = v > 0 ? -1 : 1;
+      backoff_left = 1.0;
+      preset = false;
+    }
+    if (collided) {
+      v = backoff_left > 0 ? backoff_dir * 3.0 : 0;
+      backoff_left -= 3.0 * dt;
+      pos += v * dt;
+      if (backoff_left <= 0 && key == 0)
+        collided = false;
       return;
     }
     if (key != 0) {
@@ -347,6 +367,25 @@ static void test_box_limit_below_target() {
   CHECK(s.out == 0);
 }
 
+static void test_collision_releases() {
+  Sim s(85.0);
+  s.plant.obstacle_up = 95.0;
+  s.mc.go_to(s.now, 105.0f);
+  Outcome o = s.run_until_idle();
+  CHECK(o == Outcome::COLLISION);
+  CHECK(s.out == 0);
+  CHECK(s.plant.pos < 95.0);
+  CHECK(s.presses == 1);
+  // Downwards too, e.g. onto a raised chair.
+  Sim d(95.0);
+  d.plant.obstacle_down = 80.0;
+  d.mc.go_to(d.now, 72.0f);
+  o = d.run_until_idle();
+  CHECK(o == Outcome::COLLISION);
+  CHECK(d.plant.pos > 80.0);
+  CHECK(d.presses == 1);
+}
+
 static void test_learns_coast() {
   Sim s(75.0);
   s.plant.decel = 9.0;  // coasts much further than the starting model assumes
@@ -521,6 +560,7 @@ int main(int argc, char **argv) {
   test_no_frames_while_driving();
   test_stall();
   test_box_limit_below_target();
+  test_collision_releases();
   test_learns_coast();
   test_external_motion_is_seen();
   test_guard_stops_runaway_preset();
