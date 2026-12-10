@@ -1,0 +1,2 @@
+# Tools the CI installs to validate the example config. Dependabot keeps this current.
+esphome==2026.11.2
