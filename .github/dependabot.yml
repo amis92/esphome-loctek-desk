@@ -1,0 +1,25 @@
+# Dependabot keeps the workflow actions (and their lockfile, .github/workflows/actions.lock) and the
+# CI tooling current. Version updates wait 5 days after a release; security updates are immediate.
+# Groups take minor and patch updates only: each new major version gets its own pull request.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  - package-ecosystem: pip
+    directory: /tests
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    groups:
+      pip:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

@@ -2,20 +2,29 @@ name: test
 on:
   push:
   pull_request:
+
+# Read-only by default; no job here needs to write to the repository.
+permissions:
+  contents: read
+
 jobs:
   host-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - run: bash tests/run.sh
   esphome-config:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install esphome==2026.9.1
+      - run: pip install -r tests/requirements.txt
       - name: Validate the example against this checkout
         run: |
           sed 's#source: github://amis92/esphome-loctek-desk@v1.0.0#source: {type: local, path: ../components}#' examples/desk.yaml > examples/ci.yaml
